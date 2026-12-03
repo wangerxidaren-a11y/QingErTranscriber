@@ -267,17 +267,18 @@ jobs:
 
       - name: Prepare Release APK
         run: |
-          cp app/build/outputs/apk/release/app-release.apk QingErTranscriber-v1.3.6.apk
-          ls -lh QingErTranscriber-v1.3.6.apk
+          cp app/build/outputs/apk/release/app-release.apk QingErTranscriber-v1.3.7.apk
+          ls -lh QingErTranscriber-v1.3.7.apk
 
       - name: Publish to GitHub Releases
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.3.6
-          name: 轻耳 v1.3.6（总结这次对话按钮）
+          tag_name: v1.3.7
+          name: 轻耳 v1.3.7（小红书短链修复）
           body: |
-            - 录音停止后主界面直接出“总结这次对话”按钮，点一下马上出本次对话总结
-            - 固定发布签名不变：可直接覆盖升级 v1.3.5
-            - 支持小宇宙单集链接、B 站视频链接（含 b23.tv）、泛用播客链接及本地音视频文件
+            - 修复小红书 xhslink.cn 短链解析：改用手机 UA 打开短链，保留跳转后的 xsec_token，并解码登录跳转 redirectPath 中的笔记 ID，不再报「未识别到小红书笔记链接」
+            - 新增 rednote.com 域名和 rednotecdn.com 视频直链支持
+            - 固定发布签名不变：可直接覆盖升级 v1.3.6
+            - 支持小宇宙单集链接、B 站视频链接（含 b23.tv）、小红书链接、泛用播客链接及本地音视频文件
             - 支持普通话、英语、粤语、日语、韩语自动识别并自动加标点，输出带时间戳的 Markdown 文稿
-          files: QingErTranscriber-v1.3.6.apk
+          files: QingErTranscriber-v1.3.7.apk
