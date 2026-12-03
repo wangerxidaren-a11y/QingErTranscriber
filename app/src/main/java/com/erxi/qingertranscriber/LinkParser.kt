@@ -8,6 +8,7 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.URLDecoder
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
@@ -22,6 +23,12 @@ object LinkParser {
 
     private const val DESKTOP_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+
+    // v1.3.7: Xiaohongshu short links must be fetched with a mobile UA.
+    // Desktop UA redirects xhslink.cn to rednote.com/login?redirectPath=<encoded>,
+    // hiding the note id; mobile UA goes straight to discovery/item with xsec_token.
+    private const val MOBILE_UA =
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
 
     // 内存 CookieJar：拉笔记页时拿到的 Cookie 需要带到后续的 CDN 下载请求上，
     // 否则小红书 CDN 可能直接 403。本客户端只拉媒体站页面、只下载媒体文件。
@@ -56,6 +63,7 @@ object LinkParser {
             url.contains("bilibili.com", ignoreCase = true) ||
                 url.contains("b23.tv", ignoreCase = true) -> parseBilibili(url)
             url.contains("xiaohongshu.com", ignoreCase = true) ||
+                url.contains("rednote.com", ignoreCase = true) ||
                 url.contains("xhslink.com", ignoreCase = true) ||
                 url.contains("xhslink.cn", ignoreCase = true) -> parseXiaohongshu(url)
             isDirectMediaUrl(url) -> ParsedMedia(
@@ -167,40 +175,96 @@ object LinkParser {
         )
     }
 
-    private fun parseXiaohongshu(inputUrl: String): ParsedMedia {
-        val resolvedUrl = if (inputUrl.contains("xhslink.com", ignoreCase = true) ||
-            inputUrl.contains("xhslink.cn", ignoreCase = true)
-        ) {
-            resolveFinalUrl(inputUrl)
-        } else {
-            inputUrl
+    // v1.3.7 helpers for Xiaohongshu
+    private fun extractNoteId(raw: String): String? {
+        val pattern = Regex("""/(?:explore|discovery/item)/([A-Za-z0-9]+)""")
+        pattern.find(raw)?.let { return it.groupValues[1] }
+        var decoded = raw
+        repeat(2) {
+            decoded = try {
+                URLDecoder.decode(decoded, "UTF-8")
+            } catch (e: Exception) {
+                return@repeat
+            }
+            pattern.find(decoded)?.let { return it.groupValues[1] }
         }
+        return null
+    }
 
-        val noteId = Regex("""/(?:explore|discovery/item)/([A-Za-z0-9]+)""")
-            .find(resolvedUrl)?.groupValues?.get(1)
-            ?: throw IllegalArgumentException("未识别到小红书笔记链接，请复制笔记详情页、分享口令或短链")
+    private fun extractRedirectPath(raw: String): String? {
+        // Look for redirectPath=... in raw and in once-decoded form
+        val candidates = listOf(raw, try { URLDecoder.decode(raw, "UTF-8") } catch (e: Exception) { raw })
+        for (cand in candidates) {
+            val m = Regex("""redirectPath=([^&]+)""").find(cand) ?: continue
+            val v = m.groupValues[1]
+            val dec = try { URLDecoder.decode(v, "UTF-8") } catch (e: Exception) { v }
+            if (dec.startsWith("http")) return dec
+        }
+        // If raw itself was fully encoded, decoding whole string may expose redirectPath
+        return null
+    }
 
-        val pageUrl = "https://www.xiaohongshu.com/explore/$noteId"
-        // 下载时用笔记详情页作 Referer（不用首页），否则 CDN 可能拦。
-        val xhsHeaders = mapOf(
-            "User-Agent" to DESKTOP_UA,
-            "Referer" to pageUrl
-        )
-        val html = try {
-            fetchText(pageUrl, xhsHeaders)
+    private fun fetchTextWithFinalUrl(url: String, headers: Map<String, String>): Pair<String, String> {
+        val builder = Request.Builder().url(url)
+        headers.forEach { (k, v) -> builder.header(k, v) }
+        client.newCall(builder.build()).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("页面请求失败（HTTP ${resp.code}）")
+            }
+            val finalUrl = resp.request.url.toString()
+            val body = resp.body?.string() ?: ""
+            return Pair(finalUrl, body)
+        }
+    }
+
+    private fun parseXiaohongshu(inputUrl: String): ParsedMedia {
+        // v1.3.7: Use mobile UA and preserve the final URL (including xsec_token).
+        // Do NOT reconstruct an explore/ URL from the note id: without the token
+        // that URL returns 404 / login wall.
+        var pageUrl: String
+        var html: String
+        try {
+            val first = fetchTextWithFinalUrl(inputUrl, mapOf("User-Agent" to MOBILE_UA))
+            pageUrl = first.first
+            html = first.second
         } catch (e: IllegalStateException) {
             throw IllegalStateException(
                 "小红书页面请求受限（可能触发风控），请在小红书里把视频保存到相册，然后用「选择本地文件」转录"
             )
         }
 
-        // 登录墙检测：无登录态时小红书返回登录页（通用标题、无 __INITIAL_STATE__，
-        // 页面里没有任何视频地址）。不拦下来，后面的兜底正则会把登录页 JS 里的
-        // 裸 CDN 域名当成视频地址，下载时 CDN 回 403。
+        // If we landed on a login page with redirectPath, decode it and fetch the real note page.
+        val isLoginUrl = pageUrl.contains("/login", ignoreCase = true)
+        if (isLoginUrl) {
+            val redirect = extractRedirectPath(pageUrl) ?: extractRedirectPath(html)
+            if (redirect != null) {
+                try {
+                    val second = fetchTextWithFinalUrl(redirect, mapOf("User-Agent" to MOBILE_UA))
+                    pageUrl = second.first
+                    html = second.second
+                } catch (e: Exception) {
+                    // fall through to login-wall detection below
+                }
+            }
+        }
+
+        val noteId = extractNoteId(pageUrl) ?: extractNoteId(html)
+            ?: throw IllegalArgumentException("未识别到小红书笔记链接，请复制笔记详情页、分享口令或短链")
+
+        // Download headers: mobile UA + actual final page as Referer (carries token context)
+        val xhsHeaders = mapOf(
+            "User-Agent" to MOBILE_UA,
+            "Referer" to pageUrl
+        )
+
+        // Login wall detection (adapted for rednote): a normal mobile page contains
+        // __INITIAL_STATE__; a login page has a Log in title and no initial state.
         val pageTitle = Regex("""<title>([^<]+)</title>""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1)?.trim().orEmpty()
         val isLoginWall = !html.contains("__INITIAL_STATE__") &&
             (pageTitle == "小红书 - 你的生活兴趣社区" ||
+                pageTitle.startsWith("Log in", ignoreCase = true) ||
+                pageTitle.contains("rednote", ignoreCase = true) && pageTitle.contains("Log in", ignoreCase = true) ||
                 (html.contains("login", ignoreCase = true) &&
                     (html.contains("登录") || html.contains("扫码"))))
         if (isLoginWall) {
@@ -209,41 +273,39 @@ object LinkParser {
             )
         }
 
-        val title = Regex("""<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+        val titleRaw = Regex("""<meta\s+property=["']og:title["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
             .find(html)?.groupValues?.get(1)
             ?: Regex("""<title>([^<]+)</title>""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.get(1)
             ?: "小红书笔记"
+        val title = decodeHtmlEntities(titleRaw).replace(" - 小红书", "").replace(" - rednote", "").trim()
 
-        // 多层解析视频流地址：
-        // 1) window.__INITIAL_STATE__ 里的 masterUrl（无水印 CDN 直链）
-        // 2) originVideoKey：取 key 后在页面里找包含它的完整 CDN 地址
-        // 3) og:video
-        // 4) xhscdn.com 的 mp4 直链 / sns-video CDN
         val masterUrl = Regex(""""masterUrl"\s*:\s*"([^"]+)"""")
             .find(html)?.groupValues?.get(1)
         val originKey = Regex(""""originVideoKey"\s*:\s*"([^"]+)"""")
             .find(html)?.groupValues?.get(1)
         val keyUrl = originKey?.let { key ->
-            Regex("""https://[^"'\\\s]*""" + Regex.escape(key) + """[^"'\\\s]*""")
+            Regex("""https?://[^"'\\\s]*""" + Regex.escape(key) + """[^"'\\\s]*""")
+                .find(html)?.value
+            ?: Regex("""https?[^"'\\\s]*""" + Regex.escape(key.replace("\\u002F", "/")) + """[^"'\\\s]*""")
                 .find(html)?.value
         }
-        val videoUrl = masterUrl
+        val videoUrlRaw = masterUrl
             ?: keyUrl
             ?: Regex("""<meta\s+property=["']og:video["']\s+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
                 .find(html)?.groupValues?.get(1)
             ?: Regex("""https://[^"'\\\s]*xhscdn\.com[^"'\\\s]*\.mp4[^"'\\\s]*""").find(html)?.value
-            // 兜底：域名后必须有路径，裸域名（如登录页 JS 里的 https://sns-video-qc.xhscdn.com）
-            // 绝不能被当成视频地址。
+            ?: Regex("""https://[^"'\\\s]*rednotecdn\.com[^"'\\\s]*\.mp4[^"'\\\s]*""").find(html)?.value
             ?: Regex("""https://sns-video-[^"'\\\s]+/[^"'\\\s]+""").find(html)?.value
+            ?: Regex("""https://[^"'\\\s]*sns-video[^"'\\\s]*\.mp4[^"'\\\s]*""").find(html)?.value
             ?: throw IllegalStateException(
                 "该笔记无法解析出视频地址（图文笔记没有视频，或触发了小红书风控），" +
                     "请在小红书里把视频保存到相册，然后用「选择本地文件」转录"
             )
 
         return ParsedMedia(
-            title = decodeHtmlEntities(title).replace(" - 小红书", "").trim(),
-            audioUrl = videoUrl.replace("\\u002F", "/").replace("&amp;", "&"),
+            title = title,
+            audioUrl = videoUrlRaw.replace("\\u002F", "/").replace("&amp;", "&"),
             sourceType = "小红书视频",
             headers = xhsHeaders
         )
@@ -308,8 +370,8 @@ object LinkParser {
         }
     }
 
-    private fun resolveFinalUrl(url: String): String {
-        val req = Request.Builder().url(url).header("User-Agent", DESKTOP_UA).build()
+    private fun resolveFinalUrl(url: String, ua: String = DESKTOP_UA): String {
+        val req = Request.Builder().url(url).header("User-Agent", ua).build()
         client.newCall(req).execute().use { resp ->
             return resp.request.url.toString()
         }
